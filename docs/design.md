@@ -44,8 +44,8 @@ The repo is open source but the hosted endpoint is the product. README positioni
 - Catalog is fetched at startup from `https://caseyjhand.com/fleet.json`. The portfolio owns and produces this file; the server is a consumer.
 - Document embeddings are baked into `fleet.json` at portfolio build time. The server never embeds documents — only queries.
 - Document and query embeddings must use the same model. The fleet payload declares its model id; the server refuses to load if its runtime model id doesn't match.
-- Query embedding happens once per `cyanheads_search_catalog` call on the VPS. Cosine sim against the in-memory vector set is the hot path.
-- `cyanheads_describe_entry` returns local (stdio) and remote (HTTP) snippets per client when `client` is omitted; one client's snippets (both transports) when a client is specified.
+- Each semantic search embeds the query once. Listings skip embedding.
+- `cyanheads_describe_entry` returns available snippets for every client or just the selected `client`. Only hosted servers have HTTP snippets.
 - Phase 1 runs on the VPS (stdio + HTTP). No Cloudflare Workers / Vectorize / KV / D1 dependencies.
 - The catalog refreshes by polling `fleet.json` on a configurable interval (default 1 hour). Document embeddings come along for free since they live in the same file.
 
@@ -99,16 +99,16 @@ cyanheads-mcp-server startup:
   1. Fetch fleet.json from CATALOG_URL
   2. Validate schema (Zod), including a nonempty servers array. Normalize identical exact-identity duplicates, then verify embeddingModel matches expected. Refuse to load on conflicts or mismatch.
   3. Normalize each server and tool vector in float64, then pack the rows as a single Float32Array of length (numDocs × 256) for cache locality. A vector with the wrong dimension or all zeros refuses the load (step 2 already refused non-finite components); norms more than 1e-4 from 1 log one bounded warning.
-  4. Build exact and case-insensitive name lookups that keep every owner of a tool name in payload order, alongside vector rows and metadata
+  4. Index exact and case-insensitive names, retaining all tool owners in payload order. Index exact server aliases separately.
   5. Load @huggingface/transformers with the same model id
   6. Start poll timer: every CATALOG_REFRESH_SECONDS, re-fetch; if generatedAt changed, swap in new vectors atomically
 
 cyanheads_search_catalog handler:
   1. Validate the 500-character raw ceiling and non-whitespace content, trim → prepend query prefix → embed query → truncate to 256 → normalize
-  2. Dot product against every row in the packed Float32Array
-  3. Filter by category if requested
-  4. Sort descending with name tie-breaks, slice ranked results from offset by min(limit, 1000) — a larger limit discloses the cut and the next offset; independently slice the full-match server roll-up by serversOffset (cap 10)
-  5. Return with score = cosine similarity (0-1 range)
+  2. Score the requested scope against one catalog snapshot and discard scores below SIMILARITY_FLOOR
+  3. Rank matching rows by descending score, then name. Keep the best excluded row separately if it beats every included score or none qualify inside the category.
+  4. Slice from offset by min(limit, 1000). For tools, page the full filtered server roll-up independently by serversOffset (cap 10).
+  5. Return cosine scores and combine any category and paging guidance in one notice.
 
 cyanheads_search_catalog handler, query omitted (list mode):
   1. Skip embedding and the similarity floor; take every entry in the scope that passes the category filter
@@ -154,7 +154,7 @@ interface CatalogRecord {
   npm: string;                          // "@cyanheads/arxiv-mcp-server" — drives local/stdio snippets
   github: string;
   version: string;                      // captured at generation time
-  auth: string;                         // open string; currently "none"
+  auth: string;                         // required in fleet.json, exposed by describe only with endpoint
   requiredEnvVars?: string[];           // env vars the server's manifest marks isRequired; scaffolded into JSON snippets
   composesWith?: string[];              // maintainer-written names of servers that compose with this one, in published order; an entry may name no catalog server
   embedding: number[];                  // length === FleetPayload.embeddingDims, L2-normalized
@@ -249,7 +249,7 @@ z.object({
     'What to search or list. "tools" returns individual tool matches; "servers" returns server-level matches.'
   ),
   category: z.preprocess(blankAsUnset, z.enum(['research', 'government', 'public-data', 'utility']).optional()).describe(
-    'Filter by catalog category. Omit to include all categories. Categories are catalog labels, not publisher types (a federal agency API can be public-data), and a wrong guess silently drops the matching server, so set this only when the category is known.'
+    'Filter by catalog category. Omit to include all categories. Categories are catalog labels, not publisher types (a federal agency API can be public-data), so set this only when you know the label. For a query, the notice names a stronger match outside the category if one exists.'
   ),
   limit: z.number().min(1) /* whole numbers only; maximum 1000 only when CATALOG_CLAMP_LIMITS=false */.default(5).describe(
     'Maximum number of results to return. Default 5; one call returns at most 1000, with a notice naming the offset to continue from when more matches follow.'
@@ -311,7 +311,7 @@ enrichment: {
   truncated: z.boolean().optional().describe('True when limit exceeded the 1000-per-call cap and more matches follow this page.'),
   shown: z.number().optional().describe('Results returned on this capped page.'),
   cap: z.number().optional().describe('Per-call result cap that was applied.'),
-  notice: z.string().optional().describe('Guidance for zero matches, an exhausted result page, or a page cut to the 1000-per-call cap with more matches following (names the offset to continue from). Absent otherwise.'),
+  notice: z.string().optional().describe('Guidance for zero matches, an exhausted page, or more results beyond the 1000-per-call cap (includes the continuation offset). Also names the best match outside the category if it meets the similarity floor and beats every in-category match across all pages.'),
 }
 ```
 
@@ -322,7 +322,8 @@ enrichment: {
 - Only the exact empty string reads as unset on `scope` and `category`; `" "` or `"TOOLS"` still fail validation.
 - The `servers` roll-up is present only for `scope: 'tools'` searches, ordered by `topScore` descending (name-tiebroken) and capped at 10 per page; `serversTotal` carries the true distinct count. `matchedTools` and `topScore` come from the full tool match set, independently of both offsets and the result limit. Each roll-up row's description and category come from the catalog snapshot that scored its tools, so a background refresh during the query cannot blank a row.
 - `offset` and `serversOffset` default to zero and advance independently through nullable `nextOffset` and `nextServersOffset`. Continue with the same query, scope, category, and limit. Pages use the current catalog; a refresh can change ordering. Beyond-end offsets return empty pages with the full totals and null continuation. Servers scope omits every roll-up field and rejects a nonzero `serversOffset`.
-- Zero matches are a successful empty response — `results: []` plus a `notice` on how to broaden the search — not an error.
+- Zero matches return `results: []` and broadening guidance. With both `query` and `category`, the strongest excluded match replaces generic advice if it meets the floor and no included match qualifies. With included matches, it must strictly outscore the best across all pages. Ties, weaker matches and below-floor rows produce no category hint.
+- The `notice` names that entry, its category and its score (three decimals) on both surfaces. It keeps any past-end or truncation guidance and advises removing `category` and restarting at offset 0 on later pages. The excluded row never enters the results, totals, roll-up or either pagination sequence.
 - `limit` is a whole number of at least 1, and one call returns at most 1000 results. A larger `limit` is served at 1000, not rejected, since it has one reading: when more matches follow, `ctx.enrich.truncated` adds `truncated: true`, `shown`, `cap: 1000`, and a `notice` naming the requested limit, the remaining count, and `nextOffset` (`limit 5000 exceeds the per-call cap of 1000; 23 more results follow. Continue with offset 1000.`). A page that holds every remaining match carries no truncation fields. `nextOffset` and `totalCount` keep their formulas, so continuing with the same oversized `limit` pages through every match exactly once. The cap bounds response size, not work: the full match set is ranked before the slice. A clamped call increments the `mcp.input.count_clamped` counter, and the search log line records the served limit. `CATALOG_CLAMP_LIMITS=false` advertises and enforces `maximum: 1000`, so a larger `limit` is rejected.
 
 **Error contract:**
@@ -347,20 +348,20 @@ errors: [
 
 **Description:** Return the description and install snippets for a named tool or server. For tools: the description, owning server, and connection metadata. For either kind: local (stdio, via npx) install snippets for every published server, plus remote (HTTP) connection snippets when a hosted endpoint exists — for every supported client, or one client via the client parameter.
 
-Tool entries include the owning server; server entries also include the full tool inventory. Both kinds carry `npm`, `github`, optional `endpoint`, `auth`, optional `requiredEnvVars`, optional `composesWith`, `installSnippets`, and optional `installNotice`. Catalog entries contain descriptions; tool schemas come from the connected server's `tools/list`.
+Tool entries include the owning server. Server entries include the full tool inventory. Both kinds carry `npm`, `github`, `installSnippets`, and optional `requiredEnvVars`, `composesWith` and `installNotice`. Only hosted entries include `endpoint` and `auth`, rendered together under **Remote install (HTTP)**. Catalog entries contain descriptions. Tool schemas come from the connected server’s `tools/list`.
 
 **Input schema:**
 
 ```ts
 z.object({
-  name: z.string().min(1).max(64).describe(
-    'Tool name (snake_case, e.g. "earthquake_search_events") or server name (kebab-case, e.g. "earthquake-mcp-server", or its stem before -mcp-server, e.g. "earthquake"). 1-64 characters. Exact names win; unique case-insensitive names resolve to canonical names. A tool name that more than one server owns also needs server. Use cyanheads_search_catalog to discover valid names.'
+  name: z.string().min(1).max(128).describe(
+    'Tool name ("earthquake_search_events"), server name ("earthquake-mcp-server") or stem ("earthquake"). Exact names win, then unique case-insensitive matches. Also accepts an exact npm package, GitHub URL (optional trailing / or .git) or hosted endpoint identifying one server. 1-128 characters before trimming. Use cyanheads_search_catalog to discover names.'
   ),
-  server: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).max(64).optional()).describe(   // a form client's blank reads as unset
-    'Server that owns the tool to describe — the server value cyanheads_search_catalog returned with this name. 1-64 characters, resolved like a server name, stem included. Required when the tool name has more than one owner; with a server name, it must name the same server.'
+  server: z.preprocess(blankAsUnset, z.string().min(1).max(128).optional()).describe(
+    'Owning server name, stem, npm package, GitHub URL or endpoint. Same lookup as name, 1-128 characters before trimming. Required for a tool with multiple owners. For a server lookup, both identifiers must resolve to the same server.'
   ),
   kind: z.preprocess((v) => (v === '' ? undefined : v), z.enum(['tool', 'server']).optional()).describe(
-    'Whether name refers to a tool or server. Omit to auto-detect: names containing underscores are treated as tools; names containing hyphens are treated as servers; names with neither, such as a server stem ("pubmed"), are looked up as both.'
+    'Whether name refers to a tool or server. Omit to infer a tool from underscores or a server from hyphens, otherwise try both. A matching server identifier can contain either character.'
   ),
   client: z.preprocess((v) => (v === '' ? undefined : v), z.enum(CLIENT_IDS).optional()).describe(   // 'claude-code' | 'cline' | 'codex' | 'cursor' | 'curl' | 'gemini' | 'streamable-http'
     'Return install snippets for this client only (both local and remote transports when available). "streamable-http" selects the generic mcpServers JSON; "curl" selects a connectivity probe for hosted servers. Omit for all supported clients.'
@@ -372,9 +373,13 @@ z.object({
 
 **Server resolution:** exact name, then unique case-insensitive name, then the self record (`cyanheads-mcp-server`). A name matching none of those is retried once as `<name>-mcp-server` through the same three steps, so a stem (`pubmed`) resolves to `pubmed-mcp-server` and `cyanheads` to the self record. A full name wins over its stem. A case-insensitive name several servers share resolves to nothing and is not retried, and a prefix several servers share (`noaa`) is not a stem and resolves to nothing. The `server` input resolves the same way.
 
-**Kind detection:** with `kind` omitted, a name containing `_` is a tool and one containing `-` a server; a name with neither, such as a bare stem, is looked up as both kinds, and a match on both fails with `ambiguous_kind`.
+**Identifiers.** Validate the 1–128 character bounds before trimming `name` and `server`. Only `server: ""` counts as an omitted owner. Whitespace alone matches nothing. After both name passes miss, try an exact catalog `npm`, `github` (also with a trailing `/` or `.git`) or `endpoint`. Multiple fields on one record count once. A shared remote alias stays unresolved. Where no remote alias exists, a self alias follows the canonical `cyanheads-mcp-server` lookup, including a remote replacement or an ambiguous spelling.
+
+**Kind detection.** Explicit `kind` wins. Otherwise `_` implies a tool, then `-` implies a server. A name with neither character can match both kinds and fails with `ambiguous_kind` if both match. A server alias can contain either character. When inferring the kind, a matching tool name takes precedence over an alias.
 
 **`not_found`:** the message names the kind searched (the kind set or auto-detected, else "tool or server") and the `server` scope when `server` was given. When the other kind has the name, it names that match and the recovery hint reads `Set kind to "<other kind>" and call cyanheads_describe_entry again.`
+
+**Spelling suggestions.** Only after that recovery check, `closest()` considers the searched kinds. With `server` set it considers only that owner’s tools, so an unknown owner or a server-only lookup yields none. `closest-names.ts` compares lowercase names by Levenshtein distance, taking the smaller distance to a server’s full name or stem. For a nonempty input of length `n`, accept distances up to `max(1, floor(n / 5))` or a prefix of at least four characters. Return up to three distinct canonical names ordered by distance, then name, in `error.data.closest` and the error message. No candidates means no `closest` field.
 
 **Tool resolution:** without `server`, a tool name resolves to every row with that exact spelling, else to every row of a case-insensitive match that has one spelling; several spellings resolve to nothing. More than one owning row fails with `ambiguous_owner` (`ValidationError`), naming the owners in payload order in the message and `data.owners`. With `server`, the server resolves like a server name, then the tool name matches that owner's rows exactly, then by unique case-insensitive match; a server name must resolve to the same server. The self record answers only when no remote candidate exists, or when `server` names this server and its remote entry lacks the tool.
 
@@ -403,12 +408,12 @@ interface ICatalogService {
   /** Fetch fleet.json, validate, build vector index, load embedding model. */
   initialize(): Promise<void>;
 
-  /** Semantic search. Embeds query, dot products against in-memory vectors; returns every match above the floor, best first. */
+  /** Rank in-scope matches at or above the floor before pagination. */
   search(params: {
     query: string;
     scope: 'tools' | 'servers';
     category?: CatalogCategory;
-  }): Promise<CatalogSearchResult[]>;
+  }): Promise<CatalogRanking>;
 
   /** Every entry in the scope that passes the category filter, unranked: no embedding, no floor. Ordered by name, then owning server. */
   list(params: { scope: 'tools' | 'servers'; category?: CatalogCategory }): CatalogEntry[];
@@ -416,7 +421,7 @@ interface ICatalogService {
   /**
    * Every candidate row in payload order: all owners of the exact name, else
    * all owners of a single-spelling case-insensitive match, else this server's
-   * own tool. `server` narrows to one owner (resolved like `getServer()`, stems included)
+   * own tool. `server` narrows to one owner (resolved by `getServer()`, including aliases)
    * and reaches the self tool when it names this server. The caller turns several
    * candidates into `ambiguous_owner`. Output is canonical.
    */
@@ -426,14 +431,17 @@ interface ICatalogService {
    * Exact remote lookup first, then a unique case-insensitive remote match,
    * then the static self record for `cyanheads-mcp-server`. A name with none of
    * those is retried once as `<name>-mcp-server`, so a stem resolves. Ambiguous
-   * folds return null and are not retried. Output is canonical.
+   * folds return null. Only after both passes miss, try a unique exact alias.
    */
   getServer(name: string): CatalogRecord | null;
+
+  /** Up to three canonical names for a miss, scoped to the owner’s tools when supplied. */
+  closest(name: string, kind?: 'server' | 'tool', server?: string): string[];
 
   /** List all categories present in the catalog. */
   listCategories(): CatalogCategory[];
 
-  /** Stop the refresh timer and release the embedding runtime. */
+  /** Stop the refresh timer. */
   shutdown(): void;
 
   /** Catalog metadata for diagnostics. */
@@ -455,6 +463,11 @@ interface CatalogEntry {
 interface CatalogSearchResult extends CatalogEntry {
   score: number;      // cosine similarity 0-1
   serverRecord: CatalogRecord;   // the owning server from the index snapshot that scored this row
+}
+
+interface CatalogRanking {
+  matches: CatalogSearchResult[];
+  strongerMatch?: CatalogSearchResult;  // best qualifying excluded row, only when it beats all matches
 }
 ```
 
@@ -603,13 +616,17 @@ Portfolio side:
 
 - **README is marketing-shaped.** The hosted endpoint is the product. The README's job is to convince an evaluator the endpoint is worth one line in their client config. Self-hosting docs collapse to a bottom section.
 
-- **The catalog supports hosted and local-only servers.** An optional `endpoint` controls HTTP snippets; the npm package supplies local stdio snippets. Endpoint-less entries such as `mailchimp-mcp-server` expose their required environment variables alongside install guidance.
+- **Hosted and local credentials are independent.** `endpoint` controls HTTP snippets and hosted `auth`. A local stdio install uses the npm package and can require keys even when hosted `auth` is `"none"`. Local-only entries such as `mailchimp-mcp-server` retain `requiredEnvVars` even without an install snippet.
 
-- **Self descriptions use a local fallback.** `src/services/catalog/self-record.ts` derives version and description from `package.json` and tools from the registered definitions. Exact remote names win, then unique case-insensitive remote matches; ambiguous folds return no match, and the `cyanheads` stem reaches self through the `-mcp-server` retry. Only the absence of a remote candidate (under the named owner, when `server` is set) reaches self, so remote metadata takes precedence after any refresh. The self record stays outside the vector index and is reachable only through name lookup.
+- **Self descriptions use a local fallback.** `src/services/catalog/self-record.ts` derives version and description from `package.json` and tools from the registered definitions. Exact remote names win, then unique case-insensitive remote matches; ambiguous folds return no match, and the `cyanheads` stem reaches self through the `-mcp-server` retry. Only the absence of a remote candidate (under the named owner, when `server` is set) reaches self, so remote metadata takes precedence after any refresh. The static record participates in identifier lookup and spelling suggestions but stays outside search and listings.
 
 - **Shared tool names resolve by owner, and ambiguity is an error.** Same-spelling tools under different servers stay separate search rows, so `cyanheads_describe_entry` takes an optional `server` that pairs with a result's `name` to describe exactly that row. Without it, a name with several owners fails with `ambiguous_owner` rather than returning whichever owner came last in payload order. An error, like `ambiguous_kind`, rather than a success listing candidates: a candidates result would add a third `result.kind` with no install snippets. Rejecting catalogs with shared names was ruled out because shared spellings are a valid catalog state and rejecting a whole payload over one name would stall refreshes.
 
-- **`describe` auto-detects `kind` from name format.** Tool names use underscores; server names use hyphens. `CatalogService.initialize()` validates server names at load time and rejects entries with underscores so the heuristic stays reliable. A name with neither character, a bare stem or a tool such as `calculate`, is looked up as both kinds.
+- **Server aliases use exact catalog values.** The index rejects underscores in canonical server names. Package names and URLs can contain underscores, so matching an alias overrides the punctuation heuristic. Looking up the full identifier preserves npm scopes and repository owners without fetching caller-supplied URLs.
+
+- **A near miss stays unresolved.** Name distance suggests spellings without embedding descriptions or silently choosing an install target.
+
+- **Compare category matches before pagination.** One query vector and one catalog snapshot keep both sides comparable. Comparing only the current page would flag weaker alternatives after the caller paged past the strongest match.
 
 - **An omitted query lists the catalog.** A search with no query has one reading, "everything in this scope", and browsing a category was otherwise unreachable. List mode embeds nothing, applies no floor, and returns rows in name order without scores.
 
@@ -631,7 +648,7 @@ Portfolio side:
 
 4. **Local-only catalog coverage.** Endpoint-less records already appear in the catalog. Additional local-only servers depend on the producer supplying their metadata, tool inventories, and required environment variables.
 
-5. **Retiring the self record.** `cyanheads-mcp-server` resolves through the server-local fallback because the generated catalog omits it. If `build-fleet-json.ts` ever starts including the front door, the remote entry takes precedence automatically and `src/services/catalog/self-record.ts` becomes dead code worth deleting. Nothing breaks in the meantime, so this is cleanup, not a blocker.
+5. **Retiring the self record.** If `build-fleet-json.ts` starts including `cyanheads-mcp-server`, verify the remote record covers the same tools and aliases before removing `src/services/catalog/self-record.ts`. The fallback can still supply missing tools or identifiers.
 
 ---
 

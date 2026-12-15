@@ -1,6 +1,6 @@
 # cyanheads-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 09:32:41
+Generated on: 2026-12-15 00:19:13
 
 ```text
 cyanheads-mcp-server/
@@ -163,6 +163,7 @@ cyanheads-mcp-server/
 │   ├── services/
 │   │   └── catalog/
 │   │       ├── catalog-service.ts
+│   │       ├── closest-names.ts
 │   │       ├── embeddings-runtime.ts
 │   │       ├── remote-catalog-provider.ts
 │   │       ├── self-record.ts
@@ -224,6 +225,7 @@ cyanheads-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
