@@ -24,6 +24,7 @@ await createApp({
    * declared — nothing here degrades under stateless.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [searchCatalogTool, describeEntryTool],
   resources: [],
   prompts: [],
