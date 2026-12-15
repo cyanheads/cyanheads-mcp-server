@@ -7,6 +7,9 @@
 .mcpregistry_*
 .DS_Store
 *.tsbuildinfo
+/.tsbuildinfo*
+/.vitest/
+/node_modules/.vitest-cache/
 /.claude/
 /.agents/
 /framework-skills/

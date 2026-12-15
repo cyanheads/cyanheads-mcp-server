@@ -1,9 +1,8 @@
 /**
  * @fileoverview Boots the built server (`node dist/index.js`) over stdio and reads
- * `tools/list`. Under Node the framework loads `.env` lazily inside `createApp()`,
- * so a `.env` setting reaches `clampLimitsEnabled()` only while the entry point
- * parses the server config inside `setup()`. Reads whatever `dist/` exists and
- * skips without one; it never builds.
+ * `tools/list`. The advertised limit must reflect the working directory's
+ * `.env` after `setup()` parses the server config. Reads the existing `dist/`
+ * and skips without one. It never builds.
  * @module tests/integration/entry-point.int.test
  */
 

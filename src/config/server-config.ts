@@ -99,10 +99,9 @@ export function getServerConfig(): ServerConfig {
 
 /**
  * `clampLimits` from the config `getServerConfig()` last parsed, `true` until
- * one has been parsed. Input schemas read it while `tool()` emits them at
- * import, and under Node the framework loads `.env` later, inside
- * `createApp()`; parsing here would cache a config built without `.env`. So
- * this never parses: `setup()` does, before any `tools/list` or call is served.
+ * one has been parsed. Input schemas read it at import, before the framework
+ * can format configuration errors. Leave validation to `setup()`, which runs
+ * before any `tools/list` or call is served.
  */
 export function clampLimitsEnabled(): boolean {
   return _config?.clampLimits ?? true;

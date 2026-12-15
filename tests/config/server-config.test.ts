@@ -73,10 +73,8 @@ describe('server config bounds', () => {
     });
 
     /**
-     * Input schemas read the setting during import-time emission, before the
-     * framework loads `.env` under Node, so reading it must never parse and
-     * cache the config: an unparsed config reads as on, and the setting
-     * follows whatever `getServerConfig()` parses later.
+     * Import-time schema emission must leave config validation to setup().
+     * Clamping defaults to on until getServerConfig() parses the setting.
      */
     it('reads the parsed setting without parsing, clamping until a config is parsed', () => {
       resetServerConfig();
