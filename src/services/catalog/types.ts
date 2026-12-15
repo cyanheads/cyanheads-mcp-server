@@ -157,14 +157,24 @@ export interface CatalogSearchResult extends CatalogEntry {
   serverRecord: CatalogRecord;
 }
 
+/** Matches before pagination, with the best excluded row only if it beats every match. */
+export interface CatalogRanking {
+  matches: CatalogSearchResult[];
+  strongerMatch?: CatalogSearchResult;
+}
+
 /** Service interface. */
 export interface ICatalogService {
+  /** Up to three canonical names for a miss. An owner restricts suggestions to its tools. */
+  closest(name: string, kind?: 'server' | 'tool', server?: string): string[];
+
   /**
    * Exact remote name, then unique case-insensitive remote name, then self
    * fallback. A name with none of those is retried once as
    * `<name>-mcp-server` through the same steps, so a stem ("pubmed") resolves
    * to its server. An ambiguous case-insensitive name returns null and is not
-   * retried.
+   * retried. Only after both passes miss, try a unique exact npm, GitHub
+   * or endpoint identifier, preferring remote records over self.
    */
   getServer(name: string): CatalogRecord | null;
 
@@ -202,7 +212,7 @@ export interface ICatalogService {
     query: string;
     scope: 'tools' | 'servers';
     category?: CatalogCategory;
-  }): Promise<CatalogSearchResult[]>;
+  }): Promise<CatalogRanking>;
 
   /** Stop the background refresh timer. */
   shutdown(): void;

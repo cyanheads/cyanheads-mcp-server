@@ -11,6 +11,7 @@
 import { internalError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
+import { closestNames } from './closest-names.js';
 import { type IEmbeddingsRuntime, TransformersEmbeddingsRuntime } from './embeddings-runtime.js';
 import { RemoteJsonCatalogProvider } from './remote-catalog-provider.js';
 import { getSelfCatalogRecord, getSelfCatalogTool, SELF_RECORD_NAME } from './self-record.js';
@@ -18,6 +19,7 @@ import { setCatalogService } from './service-instance.js';
 import type {
   CatalogCategory,
   CatalogEntry,
+  CatalogRanking,
   CatalogRecord,
   CatalogSearchResult,
   CatalogTool,
@@ -34,6 +36,7 @@ interface CatalogIndex {
   dims: number;
   initializedAt: string;
   payload: FleetPayload;
+  serverByAlias: Map<string, CatalogRecord | null>;
   serverByFoldedName: Map<string, CatalogRecord | null>;
   serverByName: Map<string, CatalogRecord>;
   /** Packed [serverCount × dims] row-major. */
@@ -118,7 +121,7 @@ export class CatalogService implements ICatalogService {
     query: string;
     scope: 'tools' | 'servers';
     category?: CatalogCategory;
-  }): Promise<CatalogSearchResult[]> {
+  }): Promise<CatalogRanking> {
     // Captured before the await: a refresh can swap `_index` while the query embeds.
     const index = this._assertInitialized();
     const queryVec = await this._embeddings.embedQuery(
@@ -128,33 +131,36 @@ export class CatalogService implements ICatalogService {
     );
 
     const floor = this._config.similarityFloor;
-    const results: CatalogSearchResult[] = [];
+    const matches: CatalogSearchResult[] = [];
+    let excluded: CatalogSearchResult | undefined;
+
+    function consider(score: number, server: CatalogRecord, tool?: CatalogTool) {
+      if (score < floor) return;
+      const row = { ...entryOf(server, tool), score, serverRecord: server };
+      if (!params.category || server.category === params.category) matches.push(row);
+      else if (!excluded || compareRank(row, excluded) < 0) excluded = row;
+    }
 
     if (params.scope === 'servers') {
       for (const [i, server] of index.payload.servers.entries()) {
-        if (params.category && server.category !== params.category) continue;
-        const score = dotRow(queryVec, index.serverVectors, i, index.dims);
-        if (score < floor) continue;
-        results.push({ ...entryOf(server), score, serverRecord: server });
+        consider(dotRow(queryVec, index.serverVectors, i, index.dims), server);
       }
     } else {
       let toolI = 0;
       for (const server of index.payload.servers) {
         for (const tool of server.tools) {
-          if (params.category && server.category !== params.category) {
-            toolI++;
-            continue;
-          }
-          const score = dotRow(queryVec, index.toolVectors, toolI, index.dims);
+          consider(dotRow(queryVec, index.toolVectors, toolI, index.dims), server, tool);
           toolI++;
-          if (score < floor) continue;
-          results.push({ ...entryOf(server, tool), score, serverRecord: server });
         }
       }
     }
 
-    results.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-    return results;
+    matches.sort(compareRank);
+    // Name breaks ties within a ranking, but a tied score never merits a category hint.
+    if (excluded && (!matches[0] || excluded.score > matches[0].score)) {
+      return { matches, strongerMatch: excluded };
+    }
+    return { matches };
   }
 
   list(params: { scope: 'tools' | 'servers'; category?: CatalogCategory }): CatalogEntry[] {
@@ -173,18 +179,18 @@ export class CatalogService implements ICatalogService {
    * discovery front door itself, so both name lookups fall back to the
    * server-local self record. The remote index is always consulted first: if the
    * generator ever starts emitting an exact or unique case-folded entry, that
-   * entry wins on every request and the fallback becomes unreachable — no
-   * duplication, no stale local metadata masking the real record. The static
-   * record also survives `_maybeRefresh()`'s atomic index swap by construction,
-   * since it is never part of `this._index`.
+   * entry wins. The index includes self aliases for lookup only. Neither the
+   * remote payload nor its vector stores contain the static record.
    *
    * Same-spelling tools under different servers are separate rows, so a name
    * can have several owners. Every candidate is returned in payload order and
    * the caller decides; `server` narrows to one owner's rows, resolved through
    * `getServer()`, stems included.
    */
-  getTool(name: string, server?: string): CatalogToolEntry[] {
+  getTool(input: string, server?: string): CatalogToolEntry[] {
     const index = this._assertInitialized();
+    const name = input.trim();
+    if (!name) return [];
     const folded = name.toLowerCase();
     let exact = index.toolsByName.get(name) ?? [];
     let folds = index.toolsByFoldedName.get(folded) ?? [];
@@ -208,14 +214,44 @@ export class CatalogService implements ICatalogService {
    * three steps: `pubmed` resolves to `pubmed-mcp-server`, `cyanheads` to the
    * self record. A full name wins over its stem, and a case-insensitive name
    * several servers share stays unresolved rather than falling through to the
-   * retry. A prefix several servers share (`noaa`) is not a stem and resolves
-   * to nothing.
+   * retry. Only after both passes miss can a unique, exact package or URL
+   * identify the server.
    */
-  getServer(name: string): CatalogRecord | null {
+  getServer(input: string): CatalogRecord | null {
     const index = this._assertInitialized();
+    const name = input.trim();
+    if (!name) return null;
     const full = this._lookupServer(index, name);
     if (full !== undefined) return full;
-    return this._lookupServer(index, `${name}-mcp-server`) ?? null;
+    const stem = this._lookupServer(index, `${name}-mcp-server`);
+    if (stem !== undefined) return stem;
+    return index.serverByAlias.get(name) ?? null;
+  }
+
+  closest(name: string, kind?: 'server' | 'tool', server?: string): string[] {
+    const index = this._assertInitialized();
+    const self = getSelfCatalogRecord();
+    if (server !== undefined) {
+      if (kind === 'server') return [];
+      const owner = this.getServer(server);
+      if (!owner) return [];
+      const tools = owner.tools.map((tool) => tool.name);
+      if (owner.name === SELF_RECORD_NAME && owner !== self) {
+        for (const tool of self.tools) {
+          if (!tools.some((name) => name.toLowerCase() === tool.name)) tools.push(tool.name);
+        }
+      }
+      return closestNames(name.trim(), [], tools);
+    }
+    const servers = kind === 'tool' ? [] : [...index.serverByName.keys()];
+    if (kind !== 'tool' && !index.serverByFoldedName.has(self.name)) servers.push(self.name);
+    const tools = kind === 'server' ? [] : [...index.toolsByName.keys()];
+    if (kind !== 'server') {
+      for (const tool of self.tools) {
+        if (!index.toolsByFoldedName.has(tool.name)) tools.push(tool.name);
+      }
+    }
+    return closestNames(name.trim(), servers, tools);
   }
 
   listCategories(): CatalogCategory[] {
@@ -275,6 +311,7 @@ export class CatalogService implements ICatalogService {
     const toolVectors = new Float32Array(toolCount * dims);
     const toolEntries: CatalogToolEntry[] = [];
     const serverByName = new Map<string, CatalogRecord>();
+    const serverByAlias = new Map<string, CatalogRecord | null>();
     const serverByFoldedName = new Map<string, CatalogRecord | null>();
 
     /**
@@ -330,6 +367,9 @@ export class CatalogService implements ICatalogService {
 
       pack(server.embedding, serverVectors, si, 'Server', server.name);
       serverByName.set(server.name, server);
+      for (const alias of aliases(server)) {
+        serverByAlias.set(alias, serverByAlias.has(alias) ? null : server);
+      }
       const serverFold = server.name.toLowerCase();
       serverByFoldedName.set(serverFold, serverByFoldedName.has(serverFold) ? null : server);
 
@@ -347,17 +387,24 @@ export class CatalogService implements ICatalogService {
       );
     }
 
-    return {
+    const index: CatalogIndex = {
       payload,
       serverVectors,
       toolVectors,
       toolsByName: Map.groupBy(toolEntries, (t) => t.name),
+      serverByAlias,
       serverByName,
       toolsByFoldedName: Map.groupBy(toolEntries, (t) => t.name.toLowerCase()),
       serverByFoldedName,
       dims,
       initializedAt: new Date().toISOString(),
     };
+    // A static alias must never bypass newer remote metadata or an ambiguous name.
+    const self = this._lookupServer(index, SELF_RECORD_NAME) ?? null;
+    for (const alias of aliases(getSelfCatalogRecord())) {
+      if (!serverByAlias.has(alias)) serverByAlias.set(alias, self);
+    }
+    return index;
   }
 
   private async _maybeRefresh(): Promise<void> {
@@ -416,6 +463,20 @@ export class CatalogService implements ICatalogService {
 // ---------------------------------------------------------------------------
 // Row helpers
 // ---------------------------------------------------------------------------
+
+/** One vote per record even when two fields publish the same identifier. */
+function aliases(record: CatalogRecord): Set<string> {
+  const ids = new Set([record.npm]);
+  if (record.github) {
+    ids.add(record.github).add(`${record.github}/`).add(`${record.github}.git`);
+  }
+  if (record.endpoint) ids.add(record.endpoint);
+  return ids;
+}
+
+function compareRank(a: CatalogSearchResult, b: CatalogSearchResult): number {
+  return b.score - a.score || a.name.localeCompare(b.name);
+}
 
 function dotRow(query: Float32Array, store: Float32Array, rowIdx: number, dims: number): number {
   const offset = rowIdx * dims;

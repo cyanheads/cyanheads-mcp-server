@@ -5,7 +5,11 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { describeEntryTool } from '@/mcp-server/tools/definitions/describe-entry.tool.js';
 import { initCatalogService } from '@/services/catalog/catalog-service.js';
@@ -108,12 +112,12 @@ describe('cyanheads_describe_entry — input validation', () => {
     expect(() => describeEntryTool.input.parse({})).toThrow();
   });
 
-  it('accepts a name at the maximum boundary (64 chars)', () => {
-    expect(() => describeEntryTool.input.parse({ name: 'a'.repeat(64) })).not.toThrow();
+  it('accepts a name at the maximum boundary (128 chars)', () => {
+    expect(() => describeEntryTool.input.parse({ name: 'a'.repeat(128) })).not.toThrow();
   });
 
-  it('rejects a name one character over the maximum (65 chars)', () => {
-    expect(() => describeEntryTool.input.parse({ name: 'a'.repeat(65) })).toThrow();
+  it('counts whitespace toward the raw 128-character limit', () => {
+    expect(() => describeEntryTool.input.parse({ name: 'arxiv'.padEnd(129) })).toThrow();
   });
 
   it('rejects a megabyte-scale name', () => {
@@ -121,9 +125,8 @@ describe('cyanheads_describe_entry — input validation', () => {
   });
 
   it('accepts the longest identifiers the live fleet actually uses', () => {
-    // Longest catalog tool name (42 chars) and server name (38 chars) in the
-    // published catalog, plus this server's own names.
     const realNames = [
+      'https://github.com/cyanheads/pharmacogenomics-guidelines-mcp-server',
       'courtlistener_search_financial_disclosures',
       'openstates_get_legislators_by_location',
       'pharmacogenomics-guidelines-mcp-server',
@@ -134,7 +137,7 @@ describe('cyanheads_describe_entry — input validation', () => {
       'cyanheads_describe_entry',
     ];
     for (const name of realNames) {
-      expect(name.length).toBeLessThanOrEqual(64);
+      expect(name.length).toBeLessThanOrEqual(128);
       expect(() => describeEntryTool.input.parse({ name })).not.toThrow();
     }
   });
@@ -180,16 +183,16 @@ describe('cyanheads_describe_entry — input validation', () => {
     ).not.toThrow();
   });
 
-  it('keeps an owning server name of 1-64 characters', () => {
-    for (const server of ['a', 'faa-aircraft-registry-mcp-server', 'a'.repeat(64)]) {
+  it('keeps an owning server identifier of 1-128 characters', () => {
+    for (const server of ['a', 'faa-aircraft-registry-mcp-server', 'a'.repeat(128)]) {
       expect(describeEntryTool.input.parse({ name: 'test_tool', server }).server).toBe(server);
     }
     expect(describeEntryTool.input.parse({ name: 'test_tool' }).server).toBeUndefined();
   });
 
-  it('rejects a 65-character owning server name', () => {
+  it('rejects a 129-character owning server identifier including whitespace', () => {
     expect(() =>
-      describeEntryTool.input.parse({ name: 'test_tool', server: 'a'.repeat(65) }),
+      describeEntryTool.input.parse({ name: 'test_tool', server: 'arxiv'.padStart(129) }),
     ).toThrow();
   });
 
@@ -197,12 +200,15 @@ describe('cyanheads_describe_entry — input validation', () => {
     expect(describeEntryTool.input.parse({ name: 'test_tool', server: '' }).server).toBeUndefined();
   });
 
-  it('advertises server as an optional 1-64 character string', () => {
-    const schema = z.toJSONSchema(describeEntryTool.input) as unknown as {
-      properties: { server: { type: string; minLength: number; maxLength: number } };
-      required: string[];
-    };
-    expect(schema.properties.server).toMatchObject({ type: 'string', minLength: 1, maxLength: 64 });
+  it('advertises the same 1-128 character bounds for name and optional server', () => {
+    const schema = z.toJSONSchema(describeEntryTool.input);
+    for (const field of ['name', 'server']) {
+      expect(schema.properties?.[field]).toMatchObject({
+        type: 'string',
+        minLength: 1,
+        maxLength: 128,
+      });
+    }
     expect(schema.required).toEqual(['name']);
   });
 
@@ -538,6 +544,35 @@ describe('cyanheads_describe_entry — security', () => {
     const msg = String(err instanceof Error ? err.message : err);
     expect(msg).not.toContain('CATALOG_URL');
     expect(msg).not.toContain('test.example.com');
+  });
+
+  it.each([
+    { name: 'https://user:PUBLIC_TEST_MARKER@example.test/mcp' },
+    { name: 'https://arxiv.caseyjhand.com/mcp?token=PUBLIC_TEST_MARKER' },
+    { name: 'arxiv_search', server: 'https://arxiv.caseyjhand.com/mcp#PUBLIC_TEST_MARKER' },
+    { name: 'arxiv_search', server: ' //example.test/mcp?key=PUBLIC_TEST_MARKER ' },
+  ])('keeps private URL components out of errors and logs for %j', async (args) => {
+    const input = describeEntryTool.input.parse(args);
+    const result = await runToolContract(describeEntryTool, input);
+    expect(result.structuredContent).toHaveProperty('error.data.reason', 'not_found');
+    expect(JSON.stringify(result.structuredContent)).not.toContain('PUBLIC_TEST_MARKER');
+    expect(JSON.stringify(result.content)).not.toContain('PUBLIC_TEST_MARKER');
+    const ctx = createMockContext({ errors: describeEntryTool.errors });
+    await expect(describeEntryTool.handler(input, ctx)).rejects.toMatchObject({
+      data: { reason: 'not_found' },
+    });
+    expect(JSON.stringify((ctx.log as MockContextLogger).calls)).not.toContain(
+      'PUBLIC_TEST_MARKER',
+    );
+  });
+
+  it('keeps ordinary URL and scoped package misses intact', async () => {
+    const args = { name: '@other/arxiv-mcp-server', server: 'https://example.test/mcp' };
+    const result = await runToolContract(describeEntryTool, args);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { ...args, reason: 'not_found' } },
+    });
+    for (const id of Object.values(args)) expect(JSON.stringify(result.content)).toContain(id);
   });
 
   it('injection string in name field does not cause unhandled throw', async () => {

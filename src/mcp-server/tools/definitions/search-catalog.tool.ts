@@ -8,7 +8,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createCounter, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { createCounter, escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { clampLimitsEnabled } from '@/config/server-config.js';
 import { getCatalogService } from '@/services/catalog/service-instance.js';
 import type { CatalogEntry, CatalogRecord } from '@/services/catalog/types.js';
@@ -76,7 +76,7 @@ export const searchCatalogTool = tool('cyanheads_search_catalog', {
         z.enum(['research', 'government', 'public-data', 'utility']).optional(),
       )
       .describe(
-        'Filter by catalog category. Omit to include all categories. Categories are catalog labels, not publisher types (a federal agency API can be public-data), and a wrong guess silently drops the matching server, so set this only when the category is known.',
+        'Filter by catalog category. Omit to include all categories. Categories are catalog labels, not publisher types (a federal agency API can be public-data), so set this only when you know the label. For a query, the notice names a stronger match outside the category if one exists.',
       ),
     /**
      * `.int()` would advertise and enforce the safe-integer maximum, so a larger
@@ -235,8 +235,12 @@ export const searchCatalogTool = tool('cyanheads_search_catalog', {
       .string()
       .optional()
       .describe(
-        `Guidance for zero matches, an exhausted result page, or a page cut to the ${LIMIT_CAP}-per-call cap with more matches following (names the offset to continue from). Absent otherwise.`,
+        `Guidance for zero matches, an exhausted page, or more results beyond the ${LIMIT_CAP}-per-call cap (includes the continuation offset). Also names the best match outside the category if it meets the similarity floor and beats every in-category match across all pages.`,
       ),
+  },
+
+  enrichmentTrailer: {
+    notice: { render: (notice) => (notice ? `> ${escapeMarkdownInline(notice)}` : '') },
   },
 
   errors: [
@@ -283,39 +287,12 @@ export const searchCatalogTool = tool('cyanheads_search_catalog', {
     const catalog = getCatalogService();
     const filter = { scope: input.scope, ...(input.category ? { category: input.category } : {}) };
     const ranked = query === undefined ? undefined : await catalog.search({ query, ...filter });
-    const matches: readonly (CatalogEntry & { score?: number })[] = ranked ?? catalog.list(filter);
+    const matches: readonly (CatalogEntry & { score?: number })[] =
+      ranked?.matches ?? catalog.list(filter);
     const totalMatched = matches.length;
 
     if (query !== undefined) ctx.enrich.echo(query);
     ctx.enrich.total(totalMatched);
-
-    /**
-     * `ctx.enrich.notice()` is last-wins. These notices and the truncation
-     * guidance below are exclusive: a cut page has a next offset, so it has
-     * rows, and a page with rows is neither empty nor past the end.
-     */
-    const otherScope = input.scope === 'tools' ? 'servers' : 'tools';
-    if (totalMatched === 0 && query === undefined) {
-      /**
-       * An empty listing means the filter selects nothing. With a category, the
-       * other scope lists something only when that category's servers expose no
-       * tools; a category with no servers is empty in both scopes.
-       */
-      const listHint = input.category
-        ? `Remove the category filter${catalog.list({ ...filter, scope: otherScope }).length ? ` or switch to scope "${otherScope}"` : ''}.`
-        : `Switch to scope "${otherScope}".`;
-      ctx.enrich.notice(
-        `No ${input.scope} ${input.category ? `in category "${input.category}"` : 'in the catalog'}. ${listHint}`,
-      );
-    } else if (totalMatched === 0) {
-      ctx.enrich.notice(
-        `No ${input.scope} matched. Try broadening the query${input.category ? ', removing the category filter,' : ''} or switching to scope "${otherScope}".`,
-      );
-    } else if (input.offset >= totalMatched) {
-      ctx.enrich.notice(
-        'No results on this page. Use offset 0 to return to the first result page.',
-      );
-    }
 
     const results = matches
       .slice(input.offset, input.offset + servedLimit)
@@ -330,13 +307,45 @@ export const searchCatalogTool = tool('cyanheads_search_catalog', {
       input.offset + results.length < totalMatched ? input.offset + results.length : null;
     const page = { results, scope: input.scope, offset: input.offset, nextOffset };
 
-    if (input.limit > LIMIT_CAP && nextOffset !== null) {
+    // Both notice() and truncated() set the same field. Compose guidance before writing it.
+    const stronger = ranked?.strongerMatch;
+    const notices: string[] = [];
+    const truncated = input.limit > LIMIT_CAP && nextOffset !== null;
+    const otherScope = input.scope === 'tools' ? 'servers' : 'tools';
+    if (totalMatched === 0 && query === undefined) {
+      /**
+       * An empty listing means the filter selects nothing. With a category, the
+       * other scope lists something only when that category's servers expose no
+       * tools; a category with no servers is empty in both scopes.
+       */
+      const listHint = input.category
+        ? `Remove the category filter${catalog.list({ ...filter, scope: otherScope }).length ? ` or switch to scope "${otherScope}"` : ''}.`
+        : `Switch to scope "${otherScope}".`;
+      notices.push(
+        `No ${input.scope} ${input.category ? `in category "${input.category}"` : 'in the catalog'}. ${listHint}`,
+      );
+    } else if (totalMatched === 0 && !stronger) {
+      notices.push(
+        `No ${input.scope} matched. Try broadening the query${input.category ? ', removing the category filter,' : ''} or switching to scope "${otherScope}".`,
+      );
+    } else if (totalMatched > 0 && input.offset >= totalMatched) {
+      notices.push('No results on this page. Use offset 0 to return to the first result page.');
+    } else if (truncated) {
       const remaining = totalMatched - nextOffset;
-      ctx.enrich.truncated({
-        shown: results.length,
-        cap: LIMIT_CAP,
-        guidance: `limit ${input.limit} exceeds the per-call cap of ${LIMIT_CAP}; ${remaining} more ${remaining === 1 ? 'result follows' : 'results follow'}. Continue with offset ${nextOffset}.`,
-      });
+      notices.push(
+        `limit ${input.limit} exceeds the per-call cap of ${LIMIT_CAP}; ${remaining} more ${remaining === 1 ? 'result follows' : 'results follow'}. Continue with offset ${nextOffset}.`,
+      );
+    }
+    if (stronger) {
+      notices.push(
+        `A stronger match exists outside category "${input.category}": ${stronger.name} (${stronger.category}, ${stronger.score.toFixed(3)}). Remove category${input.offset > 0 ? ' and restart at offset 0' : ''} to include it.`,
+      );
+    }
+    const guidance = notices.join(' ');
+    if (truncated) {
+      ctx.enrich.truncated({ shown: results.length, cap: LIMIT_CAP, guidance });
+    } else if (guidance) {
+      ctx.enrich.notice(guidance);
     }
 
     ctx.log.info('Search complete', { totalMatched, returned: results.length });
@@ -353,7 +362,7 @@ export const searchCatalogTool = tool('cyanheads_search_catalog', {
       string,
       { record: CatalogRecord; matchedTools: number; topScore: number }
     >();
-    for (const r of ranked) {
+    for (const r of ranked.matches) {
       const existing = serverMap.get(r.server);
       if (existing) {
         existing.matchedTools++;

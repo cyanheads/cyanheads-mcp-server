@@ -246,6 +246,77 @@ describe('cyanheads_search_catalog', () => {
     }
   });
 
+  it('keeps filtered scores, totals and roll-ups independent of the result page', async () => {
+    const page = await runToolContract(searchCatalogTool, {
+      query: 'seismic earthquake activity',
+      category: 'research',
+      offset: 1,
+      limit: 1,
+    });
+    expect(page.structuredContent).toMatchObject({
+      totalCount: 2,
+      nextOffset: null,
+      results: [{ name: 'pubmed_search_articles', score: Math.fround(Math.SQRT1_2) }],
+      serversTotal: 1,
+      servers: [
+        { name: 'pubmed-mcp-server', matchedTools: 2, topScore: Math.fround(Math.SQRT1_2) },
+      ],
+      nextServersOffset: null,
+    });
+    expect(textOf(page)).toContain('### `pubmed_search_articles`');
+    expect(textOf(page)).not.toContain('### `earthquake_search`');
+    const recovery = 'Remove category and restart at offset 0 to include it.';
+    expect(page.structuredContent).toMatchObject({ notice: expect.stringContaining(recovery) });
+    expect(textOf(page)).toContain(recovery);
+  });
+
+  it.each([
+    ['tools', 'earthquake_search', 2],
+    ['servers', 'earthquake-mcp-server', 1],
+  ] as const)(
+    'names the stronger excluded match in %s even past the end',
+    async (scope, name, count) => {
+      const hint = `A stronger match exists outside category "research": ${name} (public-data, 1.000).`;
+      for (const offset of [0, count]) {
+        const page = await runToolContract(searchCatalogTool, {
+          query: 'seismic earthquake activity',
+          category: 'research',
+          scope,
+          offset,
+        });
+        const notice =
+          offset === 0
+            ? `${hint} Remove category to include it.`
+            : `No results on this page. Use offset 0 to return to the first result page. ${hint} Remove category and restart at offset 0 to include it.`;
+        expect(page.structuredContent).toMatchObject({ totalCount: count, notice });
+        expect(textOf(page).split('\n')).toContain(`> ${notice}`);
+      }
+    },
+  );
+
+  it('replaces generic advice only if an excluded row reaches the floor', async () => {
+    for (const [query, notice] of [
+      [
+        'both research and seismic',
+        'A stronger match exists outside category "government": pubmed_fetch_articles (research, 1.000). Remove category to include it.',
+      ],
+      [
+        'totally unrelated capability',
+        'No tools matched. Try broadening the query, removing the category filter, or switching to scope "servers".',
+      ],
+    ] as const) {
+      const page = await runToolContract(searchCatalogTool, { query, category: 'government' });
+      expect(page.structuredContent).toMatchObject({
+        results: [],
+        servers: [],
+        totalCount: 0,
+        serversTotal: 0,
+        notice,
+      });
+      expect(textOf(page).split('\n')).toContain(`> ${notice}`);
+    }
+  });
+
   it('returns structured empty when every score is below the floor', async () => {
     const ctx = createMockContext({ errors: searchCatalogTool.errors });
     const input = searchCatalogTool.input.parse({

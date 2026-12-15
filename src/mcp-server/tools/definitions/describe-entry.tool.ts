@@ -13,16 +13,22 @@ import { getCatalogService } from '@/services/catalog/service-instance.js';
 import { buildAllSnippets } from '@/services/catalog/snippets.js';
 import { CLIENT_IDS } from '@/services/catalog/types.js';
 
-/**
- * Upper bound on the entry name. Fleet identifiers are bounded in practice —
- * the longest catalog tool name is 42 characters and the longest server name is
- * 38 — so 64 leaves ample headroom for fleet growth while keeping the field
- * from being effectively unbounded.
- */
-const NAME_MAX_LENGTH = 64;
+/** Includes the full repository URL and any whitespace supplied by the client. */
+const NAME_MAX_LENGTH = 128;
+
+/** Keep credentials, query strings and fragments out of diagnostics without rewriting lookup keys. */
+function displayIdentifier(value: string): string {
+  if (!value.includes('@') && !value.includes('?') && !value.includes('#')) return value;
+  return value.includes('//') || URL.canParse(value) ? '[redacted URL]' : value;
+}
 
 /** Form clients submit an untouched optional field as '': read it as unset before the length check. */
 const blankAsUnset = (value: unknown) => (value === '' ? undefined : value);
+
+const hostedAuth = z
+  .string()
+  .optional()
+  .describe('Authentication required by the hosted HTTP endpoint. Absent for local-only servers.');
 
 export const describeEntryTool = tool('cyanheads_describe_entry', {
   title: 'Describe Fleet Tool or Server',
@@ -37,17 +43,17 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
       .min(1)
       .max(NAME_MAX_LENGTH)
       .describe(
-        `Tool name (snake_case, e.g. "earthquake_search_events") or server name (kebab-case, e.g. "earthquake-mcp-server", or its stem before -mcp-server, e.g. "earthquake"). 1-${NAME_MAX_LENGTH} characters. Exact names win; unique case-insensitive names resolve to canonical names. A tool name that more than one server owns also needs server. Use cyanheads_search_catalog to discover valid names.`,
+        `Tool name (snake_case, e.g. "earthquake_search_events"), server name (kebab-case, e.g. "earthquake-mcp-server") or its stem before -mcp-server ("earthquake"). Exact names win. Unique case-insensitive matches resolve to canonical names. Also accepts an exact npm package, GitHub URL (optional trailing / or .git) or hosted endpoint identifying one server. 1-${NAME_MAX_LENGTH} characters before trimming. A tool with multiple owners also needs server. Use cyanheads_search_catalog to discover names.`,
       ),
     server: z
       .preprocess(blankAsUnset, z.string().min(1).max(NAME_MAX_LENGTH).optional())
       .describe(
-        `Server that owns the tool to describe — the server value cyanheads_search_catalog returned with this name. 1-${NAME_MAX_LENGTH} characters, resolved like a server name, stem included. Required when the tool name has more than one owner; with a server name, it must name the same server.`,
+        `Owning server, as returned in server by cyanheads_search_catalog. Accepts a server name, stem, npm package, GitHub URL or endpoint. Same lookup as name, 1-${NAME_MAX_LENGTH} characters before trimming. Required for a tool with multiple owners. For a server lookup, both identifiers must resolve to the same server.`,
       ),
     kind: z
       .preprocess(blankAsUnset, z.enum(['tool', 'server']).optional())
       .describe(
-        'Whether name refers to a tool or server. Omit to auto-detect: names containing underscores are treated as tools; names containing hyphens are treated as servers; names with neither, such as a server stem ("pubmed"), are looked up as both.',
+        'Whether name refers to a tool or server. Omit to infer a tool from underscores or a server from hyphens, otherwise try both. A matching server identifier can contain either character.',
       ),
     client: z
       .preprocess(blankAsUnset, z.enum(CLIENT_IDS).optional())
@@ -71,7 +77,7 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
               .string()
               .optional()
               .describe('Owning server hosted HTTP endpoint, when available.'),
-            auth: z.string().describe('Owning server hosted authentication requirement.'),
+            auth: hostedAuth,
             requiredEnvVars: z
               .array(z.string())
               .optional()
@@ -125,9 +131,7 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
               .describe(
                 'Streamable HTTP endpoint for the hosted deployment. Absent for local-only (stdio) servers.',
               ),
-            auth: z
-              .string()
-              .describe('Auth requirement for the hosted deployment (currently always "none").'),
+            auth: hostedAuth,
             requiredEnvVars: z
               .array(z.string())
               .optional()
@@ -193,7 +197,7 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No entry of the searched kind — the kind set or auto-detected, else both — has the given name in the catalog, under the given server when set. When the other kind has the name, the error names that match and the kind to set.',
+      when: 'No entry matches the identifier, kind and owner. The error names an exact match of the other kind or suggests up to three nearby names in closest when available.',
       recovery:
         'Use cyanheads_search_catalog to find the correct name and owning server, then call cyanheads_describe_entry again.',
     },
@@ -225,11 +229,9 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
 
   // biome-ignore lint/suspicious/useAwait: handler has no I/O but must return a Promise for the framework
   async handler(input, ctx) {
-    ctx.log.info('Describing catalog entry', {
-      name: input.name,
-      kind: input.kind,
-      server: input.server,
-    });
+    const name = displayIdentifier(input.name);
+    const server = input.server === undefined ? undefined : displayIdentifier(input.server);
+    ctx.log.info('Describing catalog entry', { name, kind: input.kind, server });
 
     const catalog = getCatalogService();
 
@@ -256,14 +258,16 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
         ? record
         : null;
     };
-    const toolEntries = resolvedKind !== 'server' ? findTools() : [];
-    const serverEntry = resolvedKind !== 'tool' ? findServer() : null;
+    const serverEntry = input.kind !== 'tool' ? findServer() : null;
+    const folded = input.name.trim().toLowerCase();
+    const canonical = serverEntry?.name.toLowerCase();
+    /** An alias can contain either separator. Prefer any matching tool name over an alias. */
+    const alias = canonical && canonical !== folded && canonical !== `${folded}-mcp-server`;
+    const toolEntries = resolvedKind !== 'server' || (!input.kind && alias) ? findTools() : [];
 
     // Ambiguity check (can happen if resolvedKind is undefined and name has neither _ nor -).
-    if (toolEntries.length && serverEntry) {
-      throw ctx.fail('ambiguous_kind', `"${input.name}" matches both a tool and a server`, {
-        name: input.name,
-      });
+    if (toolEntries.length && serverEntry && !alias) {
+      throw ctx.fail('ambiguous_kind', `"${name}" matches both a tool and a server`, { name });
     }
 
     const [toolEntry, ...otherOwners] = toolEntries;
@@ -272,20 +276,17 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
       throw ctx.fail(
         'ambiguous_owner',
         `Tool "${toolEntry.name}" has ${owners.length} owners: ${owners.join(', ')}`,
-        { name: input.name, owners },
+        { name, owners },
       );
     }
 
     const owner = toolEntry?.serverRecord ?? serverEntry;
     if (!owner) {
-      const scope = input.server === undefined ? '' : ` under server "${input.server}"`;
-      const miss = `No ${resolvedKind ?? 'tool or server'} named "${input.name}"${scope} in the catalog`;
-      const data = {
-        name: input.name,
-        ...(input.server !== undefined ? { server: input.server } : {}),
-      };
-      if (resolvedKind) {
-        // Only one kind was searched: name what the same call with the other kind would find.
+      const scope = server === undefined ? '' : ` under server "${server}"`;
+      const miss = `No ${resolvedKind ?? 'tool or server'} named "${name}"${scope} in the catalog`;
+      const data = { name, ...(server !== undefined ? { server } : {}) };
+      // Inferred tools already checked server aliases. Only probe a kind we skipped.
+      if (input.kind === 'tool' || resolvedKind === 'server') {
         const otherKind = resolvedKind === 'tool' ? 'server' : 'tool';
         const match = otherKind === 'server' ? findServer()?.name : findTools()[0]?.name;
         if (match) {
@@ -297,6 +298,13 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
           });
         }
       }
+      const closest = catalog.closest(input.name, resolvedKind, input.server);
+      if (closest.length) {
+        throw ctx.fail('not_found', `${miss}. Closest: ${closest.join(', ')}`, {
+          ...data,
+          closest,
+        });
+      }
       throw ctx.fail('not_found', miss, data);
     }
     const allSnippets = buildAllSnippets(owner);
@@ -307,8 +315,7 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
     const ownerFields = {
       npm: owner.npm,
       github: owner.github,
-      ...(owner.endpoint ? { endpoint: owner.endpoint } : {}),
-      auth: owner.auth,
+      ...(owner.endpoint ? { endpoint: owner.endpoint, auth: owner.auth } : {}),
       ...(owner.requiredEnvVars?.length ? { requiredEnvVars: owner.requiredEnvVars } : {}),
       ...(owner.composesWith?.length ? { composesWith: owner.composesWith } : {}),
       installSnippets: snippets,
@@ -364,7 +371,6 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
     }
     md.keyValue('npm', label(result.npm))
       .keyValue('GitHub', label(result.github))
-      .keyValue('Auth', label(result.auth))
       .h2('Description')
       .codeBlock(result.description);
     if (result.composesWith?.length) {
@@ -391,6 +397,7 @@ export const describeEntryTool = tool('cyanheads_describe_entry', {
     }
     if (result.endpoint) {
       md.h2('Remote install (HTTP)').keyValue('Endpoint', label(result.endpoint));
+      if (result.auth !== undefined) md.keyValue('Auth', label(result.auth));
       for (const snippet of remote)
         md.h3(label(snippet.label)).keyValue('Client', snippet.client).codeBlock(snippet.payload);
     }

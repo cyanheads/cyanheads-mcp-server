@@ -89,7 +89,7 @@ describe('argument rejection envelope', () => {
   });
 
   it('rejects a name over the declared bound on describe_entry', async () => {
-    const result = await runToolContract(describeEntryTool, { name: 'a'.repeat(65) });
+    const result = await runToolContract(describeEntryTool, { name: 'a'.repeat(129) });
 
     expect(errorOf(result)?.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(errorOf(result)?.data?.reason).toBe('invalid_arguments');

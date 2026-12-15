@@ -198,6 +198,49 @@ describe('catalog regression contracts', () => {
     }
   });
 
+  it('compares against the first match even on a weaker page and ignores tied scores', async () => {
+    payload.servers = [server(0), server(1)];
+    const [outside, inside] = payload.servers;
+    outside!.category = 'research';
+    outside!.tools[0]!.embedding = [0.8, 0.6];
+    outside!.tools[1]!.embedding = [0, 1];
+    inside!.tools[1]!.embedding = [0.6, 0.8];
+    await service.initialize();
+    for (const scope of ['tools', 'servers'] as const) {
+      const args = { query: 'fixture', category: 'utility', scope, limit: 1 };
+      const page = await runToolContract(searchCatalogTool, {
+        ...args,
+        offset: scope === 'tools' ? 1 : 0,
+      });
+      expect(page.structuredContent).toMatchObject({
+        results: [{ score: scope === 'tools' ? Math.fround(0.6) : 1 }],
+      });
+      expect(page.structuredContent).not.toHaveProperty('notice');
+      const past = await runToolContract(searchCatalogTool, { ...args, offset: 2 });
+      expect(past.structuredContent).toMatchObject({
+        notice: 'No results on this page. Use offset 0 to return to the first result page.',
+      });
+      expect(text(past)).not.toContain('outside category');
+    }
+  });
+
+  it('escapes an excluded catalog name only in the Markdown notice', async () => {
+    payload.servers[0]!.tools[0]!.name = literal;
+    payload.servers[0]!.tools[1]!.embedding = [0, 1];
+    payload.servers.length = 1;
+    await service.initialize();
+    const result = await runToolContract(searchCatalogTool, {
+      query: 'fixture',
+      category: 'research',
+    });
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(literal) });
+    const rendered = html(text(result));
+    expect(rendered).toContain('[link](https://example.test)');
+    expect(rendered).toContain('**bold**');
+    expect(rendered).toContain('# injected');
+    expect(rendered).not.toMatch(/<a |<h1>|<pre>/);
+  });
+
   describe('the 1000-row per-call cap', () => {
     /**
      * Two rows past the cap under distinct zero-padded names, so name order is
@@ -239,6 +282,33 @@ describe('catalog regression contracts', () => {
       await service.initialize();
       all = payload.servers.flatMap((s) => s.tools.map((t) => t.name));
       expect(all).toHaveLength(1002);
+    });
+
+    it('preserves continuation and roll-up counts when a category excludes the best tool', async () => {
+      for (const s of payload.servers) for (const t of s.tools) t.embedding = [0.8, 0.6];
+      payload.servers.push({ ...server(9), category: 'government' });
+      payload.generatedAt = 'new';
+      await vi.advanceTimersByTimeAsync(1100);
+      embedQuery.mockClear();
+      const result = await runToolContract(searchCatalogTool, {
+        query: 'fixture',
+        category: 'utility',
+        limit: 1001,
+      });
+      const notice =
+        'limit 1001 exceeds the per-call cap of 1000; 2 more results follow. Continue with offset 1000. A stronger match exists outside category "utility": fixture_09_0 (government, 1.000). Remove category to include it.';
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1002,
+        serversTotal: 6,
+        nextOffset: 1000,
+        truncated: true,
+        shown: 1000,
+        cap: 1000,
+        notice,
+      });
+      expect(text(result).split('\n')).toContain(`> ${notice}`);
+      expect(names(result)).toEqual(all.slice(0, 1000));
+      expect(embedQuery).toHaveBeenCalledOnce();
     });
 
     it('serves a limit at or under the cap whole, with nothing disclosed', async () => {
@@ -407,7 +477,7 @@ describe('catalog regression contracts', () => {
         tools: original.tools.map(({ name, description }) => ({ name, description })),
       },
     });
-    const scores = await service.search({ query: 'fixture', scope: 'tools' });
+    const { matches: scores } = await service.search({ query: 'fixture', scope: 'tools' });
     expect(scores).toHaveLength(24);
     expect(scores.every((s) => s.score === 1)).toBe(true);
     payload.generatedAt = 'next';
@@ -439,7 +509,7 @@ describe('catalog regression contracts', () => {
     expect(text(found)).not.toContain('later_nonmatch');
     const described = await runToolContract(describeEntryTool, { name: first.name });
     expect(described.structuredContent).toMatchObject({ result: { toolCount: 2 } });
-    expect(await service.search({ query: 'no match', scope: 'servers' })).toEqual([
+    expect((await service.search({ query: 'no match', scope: 'servers' })).matches).toEqual([
       {
         name: later.name,
         server: later.name,
@@ -541,7 +611,7 @@ describe('catalog regression contracts', () => {
     payload.servers[1]!.tools[0] = { ...payload.servers[0]!.tools[0]! };
     await service.initialize();
     expect(service.stats().toolCount).toBe(24);
-    const rows = await service.search({ query: 'fixture', scope: 'tools' });
+    const { matches: rows } = await service.search({ query: 'fixture', scope: 'tools' });
     expect(rows.filter((r) => r.name === 'fixture_00_0').map((r) => r.server)).toEqual([
       'fixture-00',
       'fixture-01',
@@ -590,6 +660,62 @@ describe('catalog regression contracts', () => {
     }
   });
 
+  it('swaps aliases and spelling suggestions with the catalog without embedding or fetching inputs', async () => {
+    payload.servers = [server(1)];
+    await service.initialize();
+    embedQuery.mockClear();
+    const tool = { name: 'fixture_01_0', server: 'https://example.test/01/mcp' };
+    const typo = { name: 'fixture_01' };
+    const first = await runToolContract(describeEntryTool, tool);
+    expect(first.structuredContent).toMatchObject({ result: { server: 'fixture-01' } });
+    expect(text(first)).toContain('fixture-01');
+    const miss = await runToolContract(describeEntryTool, typo);
+    expect(miss.structuredContent).toHaveProperty('error.data.closest', [
+      'fixture_01_0',
+      'fixture_01_1',
+    ]);
+    expect(text(miss)).toContain('Closest: fixture_01_0, fixture_01_1');
+    payload = {
+      ...payload,
+      generatedAt: 'new',
+      servers: [{ ...server(1), endpoint: 'https://example.test/new', tools: [] }],
+    };
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(service.getServer(tool.server)).toBeNull();
+    expect(service.getServer('https://example.test/new')?.name).toBe('fixture-01');
+    const removed = await runToolContract(describeEntryTool, typo);
+    expect(removed.structuredContent).toHaveProperty('error.data.reason', 'not_found');
+    expect(removed.structuredContent).not.toHaveProperty('error.data.closest');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(embedQuery).not.toHaveBeenCalled();
+  });
+
+  it('suggests only reachable self tool spellings under the resolved owner', async () => {
+    payload.servers = [
+      {
+        ...server(1),
+        name: 'cyanheads-mcp-server',
+        tools: [{ name: 'CYANHEADS_SEARCH_CATALOG', description: 'Remote', embedding: [1, 0] }],
+      },
+    ];
+    await service.initialize();
+    const owner = 'https://cyanheads.caseyjhand.com/mcp';
+    for (const [name, canonical] of [
+      ['cyanheads_serch_catalog', 'CYANHEADS_SEARCH_CATALOG'],
+      ['cyanheads_describe_entr', 'cyanheads_describe_entry'],
+    ] as const) {
+      const miss = await runToolContract(describeEntryTool, { name, server: owner });
+      expect(miss.structuredContent).toMatchObject({
+        error: { data: { reason: 'not_found', closest: [canonical] } },
+      });
+      expect(text(miss)).toContain(`Closest: ${canonical}\n`);
+      const retry = await runToolContract(describeEntryTool, { name: canonical, server: owner });
+      expect(retry.structuredContent).toMatchObject({
+        result: { kind: 'tool', name: canonical, server: 'cyanheads-mcp-server' },
+      });
+    }
+  });
+
   it('keeps exact collision winners, refuses ambiguous folds, and rebuilds remote precedence on refresh', async () => {
     const lower = {
       ...server(0),
@@ -605,6 +731,8 @@ describe('catalog regression contracts', () => {
     await service.initialize();
     expect(service.getServer(lower.name)?.name).toBe(upper.name);
     expect(service.getServer('cyanheads')?.name).toBe(upper.name);
+    expect(service.getServer('https://cyanheads.caseyjhand.com/mcp')?.name).toBe(upper.name);
+    expect(service.closest('Cyanheds', 'server')).toEqual([upper.name]);
     expect(service.getTool('cyanheads_search_catalog').map((t) => t.description)).toEqual([
       'remote upper',
     ]);
@@ -655,7 +783,7 @@ describe('catalog regression contracts', () => {
         .filter((s) => s.tools.some((t) => t.name === shared.name))
         .map((s) => s.name);
       await service.initialize();
-      const rows = await service.search({ query: 'fixture', scope: 'tools' });
+      const { matches: rows } = await service.search({ query: 'fixture', scope: 'tools' });
       expect(rows.filter((r) => r.name === shared.name).map((r) => r.server)).toEqual(owners);
       for (const row of rows.filter((r) => r.name === shared.name)) {
         for (const kind of [undefined, 'tool'] as const) {

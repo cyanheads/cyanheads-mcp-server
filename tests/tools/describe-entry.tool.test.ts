@@ -427,6 +427,40 @@ describe('cyanheads_describe_entry', () => {
     }
   });
 
+  it.each(['mailchimp-mcp-server', 'mailchimp_list_audiences'])(
+    'keeps local key requirements visible for %s even with an HTTP-only client',
+    async (name) => {
+      const described = await runToolContract(describeEntryTool, { name, client: 'curl' });
+      const { result } = describeEntryTool.output.parse(described.structuredContent);
+      expect(result).not.toHaveProperty('endpoint');
+      expect(result).not.toHaveProperty('auth');
+      expect(result.requiredEnvVars).toEqual(['MAILCHIMP_API_KEY']);
+      expect(result.installSnippets).toEqual([]);
+      const text = described.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('MAILCHIMP_API_KEY');
+      expect(text).toContain('curl requires a hosted HTTP endpoint');
+      expect(text).not.toContain('**Auth:**');
+      expect(text).not.toContain('## Remote install (HTTP)');
+    },
+  );
+
+  it.each(['earthquake-mcp-server', 'earthquake_search'])(
+    'includes hosted auth for %s alongside the HTTP endpoint',
+    async (name) => {
+      const described = await runToolContract(describeEntryTool, { name, client: 'codex' });
+      expect(described.structuredContent).toMatchObject({
+        result: { endpoint: 'https://earthquake.caseyjhand.com/mcp', auth: 'none' },
+      });
+      const text = described.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      const [header, remote] = text.split('## Remote install (HTTP)');
+      expect(header).not.toContain('**Auth:**');
+      expect(remote).toContain(
+        '**Endpoint:** `https://earthquake.caseyjhand.com/mcp`\n**Auth:** `none`',
+      );
+      expect(text.match(/\*\*Auth:\*\*/g)).toHaveLength(1);
+    },
+  );
+
   it('throws not_found for an unknown name', async () => {
     const ctx = createMockContext({ errors: describeEntryTool.errors });
     const input = describeEntryTool.input.parse({ name: 'nonexistent-mcp-server', kind: 'server' });
@@ -511,7 +545,6 @@ describe('cyanheads_describe_entry', () => {
         server: 'earthquake-mcp-server',
         npm: '@cyanheads/earthquake-mcp-server',
         github: 'https://github.com/cyanheads/earthquake-mcp-server',
-        auth: 'none',
         installSnippets: [],
       },
     };
@@ -664,7 +697,6 @@ describe('cyanheads_describe_entry', () => {
         version: '1.0.0',
         npm: '@cyanheads/mailchimp-mcp-server',
         github: 'https://github.com/cyanheads/mailchimp-mcp-server',
-        auth: 'none',
         requiredEnvVars: ['MAILCHIMP_API_KEY'],
         toolCount: 1,
         tools: [{ name: 'mailchimp_list_audiences', description: 'List Mailchimp audiences.' }],
@@ -1245,35 +1277,168 @@ describe('cyanheads_describe_entry — wrong-kind names and server stems', () =>
     }
   });
 
+  it('omits an empty form owner but never broadens a whitespace-only owner', async () => {
+    await load([quake]);
+    const name = 'earthquake_search';
+    const omitted = await runToolContract(describeEntryTool, { name, server: '' });
+    expect(omitted.structuredContent).toMatchObject({ result: { name, server: quake.name } });
+    const scoped = await runToolContract(describeEntryTool, { name, server: ' ' });
+    expect(scoped.structuredContent).toMatchObject({
+      error: { data: { reason: 'not_found', name, server: ' ' } },
+    });
+    expect(text(scoped)).toContain('under server " "');
+  });
+
+  it.each([
+    ['earthquake-mcp-server', 'earthquake_search', 'https://earthquake.caseyjhand.com/mcp'],
+    ['cyanheads-mcp-server', 'cyanheads_search_catalog', 'https://cyanheads.caseyjhand.com/mcp'],
+  ])('accepts exact identifiers for %s as either name or owner', async (server, tool, endpoint) => {
+    await load([quake]);
+    const github = `https://github.com/cyanheads/${server}`;
+    for (const id of [
+      server,
+      server.slice(0, -'-mcp-server'.length),
+      `@cyanheads/${server}`,
+      github,
+      `${github}/`,
+      `${github}.git`,
+      endpoint,
+    ]) {
+      const padded = ` ${id}\t`;
+      const record = await runToolContract(describeEntryTool, { name: padded, server });
+      expect(record.structuredContent).toMatchObject({ result: { kind: 'server', name: server } });
+      expect(text(record)).toContain(`# Server: \`${server}\``);
+      const owned = await runToolContract(describeEntryTool, { name: ` ${tool} `, server: padded });
+      expect(owned.structuredContent).toMatchObject({
+        result: { kind: 'tool', name: tool, server },
+      });
+      expect(text(owned)).toContain(`# Tool: \`${tool}\``);
+      expect(text(owned)).toContain(server);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['plain', 'hyphen-tool', 'under_score'])(
+    'resolves a tool before the colliding alias %s',
+    async (name) => {
+      await load([{ ...named('owned', [name]), npm: name }]);
+      const result = await runToolContract(describeEntryTool, { name });
+      expect(result.structuredContent).toMatchObject({ result: { name, kind: 'tool' } });
+      const explicit = await runToolContract(describeEntryTool, { name, kind: 'server' });
+      expect(explicit.structuredContent).toMatchObject({
+        result: { name: 'owned', kind: 'server' },
+      });
+    },
+  );
+
+  it('accepts underscores in aliases and prioritizes tool names over aliases', async () => {
+    await load([{ ...quake, npm: 'quake_pkg', endpoint: 'earthquake_search' }]);
+    for (const [input, expected] of [
+      [{ name: 'quake_pkg' }, quake.name],
+      [{ name: 'earthquake_search' }, 'earthquake_search'],
+      [{ name: 'earthquake_search', kind: 'server' }, quake.name],
+    ] as const) {
+      const result = await runToolContract(describeEntryTool, input);
+      expect(result.structuredContent).toMatchObject({ result: { name: expected } });
+    }
+    const wrong = await runToolContract(describeEntryTool, { name: 'quake_pkg', kind: 'tool' });
+    expect(wrong.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'not_found',
+          recovery: { hint: expect.stringContaining('Set kind to "server"') },
+        },
+      },
+    });
+  });
+
+  it.each([
+    [{ name: 'Earthquke' }, 'earthquake-mcp-server'],
+    [{ name: 'earthquake-mcp-servr' }, 'earthquake-mcp-server'],
+    [{ name: 'EARTHQUAKE_SERCH' }, 'earthquake_search'],
+    [{ name: 'earthquake_serch', server: quake.npm }, 'earthquake_search'],
+    [{ name: 'cyanheds' }, 'cyanheads-mcp-server'],
+    [{ name: 'cyanheads_serch_catalog', server: 'cyanheads' }, 'cyanheads_search_catalog'],
+    [{ name: 'earthquake-search', kind: 'tool' as const }, 'earthquake_search'],
+  ] as const)('suggests $1 for %j without substituting it', async (input, expected) => {
+    await load([quake, wiki]);
+    const result = await runToolContract(describeEntryTool, input);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'not_found', closest: [expected] },
+      },
+    });
+    expect(text(result)).toContain(`Closest: ${expected}`);
+  });
+
+  it.each([
+    { name: 'earthquake_serch', server: wiki.endpoint },
+    { name: 'earthquake_serch', server: 'unknown' },
+    { name: 'earthquake_serch', server: ' ' },
+    { name: 'earthquake_serch', kind: 'server' as const },
+    { name: 'earthquke', kind: 'server' as const, server: 'earthquake' },
+    { name: 'earthquake-search' },
+    { name: 'ear' },
+  ])('does not suggest a match outside the scope of %j', async (input) => {
+    await load([quake, wiki]);
+    const result = await runToolContract(describeEntryTool, input);
+    expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_found' } } });
+    expect(result.structuredContent).not.toHaveProperty('error.data.closest');
+    expect(text(result)).not.toContain('Closest:');
+  });
+
+  it('ranks distinct names by edit distance then name across kinds and owners', async () => {
+    await load([
+      named('abcdzzz-mcp-server', ['abcdxx', 'abch', 'abcg', 'abcdyy']),
+      named('abcf-mcp-server', ['abcg', 'abce']),
+    ]);
+    const result = await runToolContract(describeEntryTool, { name: 'abcd' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'not_found', closest: ['abce', 'abcf-mcp-server', 'abcg'] } },
+    });
+    expect(text(result)).toContain('Closest: abce, abcf-mcp-server, abcg');
+  });
+
   it('returns not_found for a prefix several servers share', async () => {
     await load([quake, named('noaa-climate-mcp-server'), named('noaa-marine-mcp-server')]);
     const result = await runToolContract(describeEntryTool, { name: 'noaa' });
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
-        message: 'No tool or server named "noaa" in the catalog',
-        data: { reason: 'not_found', recovery: { hint: declared.recovery } },
+        message:
+          'No tool or server named "noaa" in the catalog. Closest: noaa-marine-mcp-server, noaa-climate-mcp-server',
+        data: {
+          reason: 'not_found',
+          recovery: { hint: declared.recovery },
+          closest: ['noaa-marine-mcp-server', 'noaa-climate-mcp-server'],
+        },
       },
     });
   });
 
   /** A stem is exactly `<name>-mcp-server`: a prefix one server alone starts with is not one. */
   it.each([
-    { input: { name: 'usgs' }, message: 'No tool or server named "usgs" in the catalog' },
+    {
+      input: { name: 'usgs' },
+      message: 'No tool or server named "usgs" in the catalog. Closest: usgs-water-mcp-server',
+      extra: { closest: ['usgs-water-mcp-server'] },
+    },
     {
       input: { name: 'water_get_conditions', server: 'usgs' },
+      extra: {},
       message: 'No tool named "water_get_conditions" under server "usgs" in the catalog',
     },
   ])(
     'returns not_found on both surfaces for $input.name (server $input.server), a prefix only one server starts with',
-    async ({ input, message }) => {
+    async ({ input, message, extra }) => {
       await load([quake, named('usgs-water-mcp-server', ['water_get_conditions'])]);
       const result = await runToolContract(describeEntryTool, input);
       expect(result.structuredContent).toEqual({
         error: {
           code: JsonRpcErrorCode.NotFound,
           message,
-          data: { reason: 'not_found', ...input, recovery: { hint: declared.recovery } },
+          data: { reason: 'not_found', ...input, ...extra, recovery: { hint: declared.recovery } },
         },
       });
       expect(text(result).split('\n')).toEqual(

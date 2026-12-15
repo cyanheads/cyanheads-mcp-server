@@ -44,6 +44,7 @@ const TEST_RESULT: CatalogSearchResult = {
 /** Create a deterministic catalog service for tool contract, smoke, and fuzz tests. */
 export function createCatalogServiceFake(): ICatalogService {
   return {
+    closest: () => [],
     getServer: (name) => (name === TEST_SERVER.name ? TEST_SERVER : null),
     getTool: (name, server) =>
       name === TEST_SERVER.tools[0]!.name && (server === undefined || server === TEST_SERVER.name)
@@ -59,7 +60,7 @@ export function createCatalogServiceFake(): ICatalogService {
     },
     listCategories: () => [TEST_SERVER.category],
     async search({ query }) {
-      return query.trim() ? [TEST_RESULT] : [];
+      return { matches: query.trim() ? [TEST_RESULT] : [] };
     },
     shutdown() {},
     stats: () => ({

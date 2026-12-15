@@ -255,7 +255,10 @@ describe('CatalogService', () => {
       mockFetchOk(MINIMAL_PAYLOAD);
       await service.initialize();
 
-      const results = await service.search({ query: 'earthquake activity', scope: 'tools' });
+      const { matches: results } = await service.search({
+        query: 'earthquake activity',
+        scope: 'tools',
+      });
 
       expect(results.length).toBeGreaterThan(0);
       // E0-aligned tool (earthquake_search) should rank first.
@@ -271,7 +274,10 @@ describe('CatalogService', () => {
       mockFetchOk(MINIMAL_PAYLOAD);
       await service.initialize();
 
-      const results = await service.search({ query: 'arxiv research', scope: 'servers' });
+      const { matches: results } = await service.search({
+        query: 'arxiv research',
+        scope: 'servers',
+      });
 
       expect(results[0]!.name).toBe('arxiv-mcp-server');
       expect(results[0]!.server).toBe('arxiv-mcp-server');
@@ -284,7 +290,7 @@ describe('CatalogService', () => {
       mockFetchOk(MINIMAL_PAYLOAD);
       await service.initialize();
 
-      const results = await service.search({ query: 'unrelated', scope: 'tools' });
+      const { matches: results } = await service.search({ query: 'unrelated', scope: 'tools' });
 
       expect(results).toHaveLength(0);
     });
@@ -295,7 +301,7 @@ describe('CatalogService', () => {
       mockFetchOk(MINIMAL_PAYLOAD);
       await service.initialize();
 
-      const results = await service.search({
+      const { matches: results } = await service.search({
         query: 'generic',
         scope: 'servers',
         category: 'research',
@@ -306,13 +312,43 @@ describe('CatalogService', () => {
       }
     });
 
+    it('includes the floor and breaks excluded score ties by name, never by payload order', async () => {
+      service = new CatalogService(
+        { ...TEST_CONFIG, similarityFloor: 0.5 },
+        makeMockEmbeddings({ broad: [0.5, 0.5, 0.5, 0.5] }),
+      );
+      mockFetchOk(MINIMAL_PAYLOAD);
+      await service.initialize();
+      for (const scope of ['tools', 'servers'] as const) {
+        const ranked = await service.search({ query: 'broad', scope, category: 'utility' });
+        expect(ranked.matches).toEqual([]);
+        expect(ranked.strongerMatch).toMatchObject({
+          name: scope === 'tools' ? 'arxiv_search' : 'arxiv-mcp-server',
+          score: 0.5,
+        });
+      }
+    });
+
+    it('compares scores before rounding them for display', async () => {
+      service = new CatalogService(TEST_CONFIG, makeMockEmbeddings({ close: [1, 1.0001, 0, 0] }));
+      mockFetchOk(MINIMAL_PAYLOAD);
+      await service.initialize();
+      const ranked = await service.search({
+        query: 'close',
+        scope: 'tools',
+        category: 'public-data',
+      });
+      expect(ranked.matches.map((r) => r.name)).toEqual(['earthquake_search']);
+      expect(ranked.strongerMatch?.name).toBe('arxiv_search');
+    });
+
     it('returns every match above the floor, each carrying its owning server record', async () => {
       const embeddings = makeMockEmbeddings({ broad: [0.5, 0.5, 0.5, 0.5] });
       service = new CatalogService(TEST_CONFIG, embeddings);
       mockFetchOk(MINIMAL_PAYLOAD);
       await service.initialize();
 
-      const tools = await service.search({ query: 'broad', scope: 'tools' });
+      const { matches: tools } = await service.search({ query: 'broad', scope: 'tools' });
       // All three tools score 0.5, above the 0.3 floor; equal scores break by name.
       expect(tools.map((r) => [r.name, r.server, r.score])).toEqual([
         ['arxiv_search', 'arxiv-mcp-server', 0.5],
@@ -321,7 +357,7 @@ describe('CatalogService', () => {
       ]);
       for (const row of tools) expect(row.serverRecord).toBe(service.getServer(row.server));
 
-      const servers = await service.search({ query: 'broad', scope: 'servers' });
+      const { matches: servers } = await service.search({ query: 'broad', scope: 'servers' });
       expect(servers.map((r) => r.name)).toEqual(['arxiv-mcp-server', 'earthquake-mcp-server']);
       for (const row of servers) expect(row.serverRecord).toBe(service.getServer(row.name));
     });
@@ -482,7 +518,7 @@ describe('CatalogService', () => {
 
       // Every scope, every category — the static record is never a search candidate.
       for (const scope of ['tools', 'servers'] as const) {
-        const results = await service.search({ query: 'anything at all', scope });
+        const { matches: results } = await service.search({ query: 'anything at all', scope });
         expect(results.some((r) => r.name.startsWith('cyanheads'))).toBe(false);
       }
     });
@@ -539,6 +575,19 @@ describe('CatalogService', () => {
       expect(record!.version).toBe('99.0.0');
       expect(record!.endpoint).toBe('https://remote.example.com/mcp');
       expect(service.stats().serverCount).toBe(3);
+    });
+
+    it('resolves a static self alias through the current remote record', async () => {
+      mockFetchOk(PAYLOAD_WITH_SELF);
+      await service.initialize();
+      const id = 'https://cyanheads.caseyjhand.com/mcp';
+      expect(service.getServer(id)).toBe(service.getServer('cyanheads'));
+      expect(service.getTool('cyanheads_search_catalog', id)[0]?.description).toBe(
+        'Remote-catalog tool description.',
+      );
+      expect(service.closest('cyanheads_describe_entr', 'tool', id)).toEqual([
+        'cyanheads_describe_entry',
+      ]);
     });
 
     it('prefers a remote tool entry over the fallback', async () => {
@@ -769,6 +818,54 @@ describe('CatalogService', () => {
         expect(service.getServer(prefix)).toBeNull();
       }
       expect(service.getServer('usgs-water')?.name).toBe('usgs-water-mcp-server');
+    });
+
+    it('resolves only exact published aliases, with GitHub suffixes confined to that field', async () => {
+      await load([quake, arxiv]);
+      expect(service.getServer(quake.npm)?.name).toBe(quake.name);
+      for (const id of [
+        quake.npm.toUpperCase(),
+        '@other/earthquake-mcp-server',
+        `${quake.npm}/`,
+        `${quake.endpoint}/`,
+        `${quake.endpoint}.git`,
+        `${quake.github}.git/`,
+        `${quake.github}?ref=main`,
+        'https://github.com/other/earthquake-mcp-server',
+      ])
+        expect(service.getServer(id)).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('blocks alias fallback on ambiguous folds and shared aliases, including self aliases', async () => {
+      const self = '@cyanheads/cyanheads-mcp-server';
+      await load([
+        { ...quake, npm: self, endpoint: 'BeTa' },
+        { ...arxiv, npm: self, endpoint: 'Beta-MCP-server' },
+        { ...named('Beta-mcp-server'), npm: 'earthquake' },
+        { ...named('BETA-MCP-SERVER'), npm: 'cyanheads' },
+      ]);
+      expect(service.getServer('BeTa')).toBeNull();
+      expect(service.getServer('Beta-MCP-server')).toBeNull();
+      expect(service.getServer(self)).toBeNull();
+      expect(service.getTool('earthquake_search', self)).toEqual([]);
+      expect(service.getServer('earthquake')?.name).toBe(quake.name);
+      expect(service.getServer('cyanheads')?.name).toBe('cyanheads-mcp-server');
+    });
+
+    it('prefers a remote alias over self and counts the same record only once', async () => {
+      const id = 'https://cyanheads.caseyjhand.com/mcp';
+      await load([{ ...quake, endpoint: id, github: id }]);
+      expect(service.getServer(id)?.name).toBe(quake.name);
+    });
+
+    it('uses one edit through nine characters, then two at ten, even without a shared prefix', async () => {
+      await load([named('abcdefghij-mcp-server')]);
+      expect(service.closest('xbcdefghi')).toEqual([]);
+      expect(service.closest('bcdefghij')).toEqual(['abcdefghij-mcp-server']);
+      expect(service.closest('xycdefghij')).toEqual(['abcdefghij-mcp-server']);
+      expect(service.closest('xyzdefghij')).toEqual([]);
+      expect(service.closest('  ')).toEqual([]);
     });
 
     it('narrows getTool to an owner named by its stem', async () => {
@@ -1015,16 +1112,16 @@ describe('CatalogService', () => {
         mockFetchOk(withEarthquakeVectors(scaled(UNIT, s), scaled(UNIT, s)));
         await service.initialize();
 
-        const tools = await service.search({ query: 'mixed', scope: 'tools' });
+        const { matches: tools } = await service.search({ query: 'mixed', scope: 'tools' });
         expect(tools.find((r) => r.name === 'earthquake_search')?.score).toBeCloseTo(COSINE, 6);
-        const servers = await service.search({ query: 'mixed', scope: 'servers' });
+        const { matches: servers } = await service.search({ query: 'mixed', scope: 'servers' });
         expect(servers.find((r) => r.name === 'earthquake-mcp-server')?.score).toBeCloseTo(
           COSINE,
           6,
         );
 
         // A scaled server vector no longer outranks the server the query is about.
-        const ranked = await service.search({ query: 'arxiv', scope: 'servers' });
+        const { matches: ranked } = await service.search({ query: 'arxiv', scope: 'servers' });
         expect(ranked.map((r) => r.name)).toEqual(['arxiv-mcp-server', 'earthquake-mcp-server']);
         expect(ranked[1]!.score).toBeCloseTo(0.8, 6);
       },
@@ -1037,11 +1134,13 @@ describe('CatalogService', () => {
 
       for (const query of Object.keys(queries)) {
         for (const scope of ['tools', 'servers'] as const) {
-          const rows = await service.search({ query, scope });
+          const { matches: rows } = await service.search({ query, scope });
           expect(rows.every((r) => Number.isFinite(r.score))).toBe(true);
         }
       }
-      const [top] = await service.search({ query: 'quake', scope: 'tools' });
+      const {
+        matches: [top],
+      } = await service.search({ query: 'quake', scope: 'tools' });
       expect(top).toMatchObject({ name: 'earthquake_search', server: 'earthquake-mcp-server' });
       expect(top!.score).toBeCloseTo(1, 6);
     });
@@ -1053,9 +1152,13 @@ describe('CatalogService', () => {
       await service.initialize();
 
       expect(warning).not.toHaveBeenCalled();
-      const [tool] = await service.search({ query: 'quake', scope: 'tools' });
+      const {
+        matches: [tool],
+      } = await service.search({ query: 'quake', scope: 'tools' });
       expect(tool!.score).toBeCloseTo(1, 6);
-      const [server] = await service.search({ query: 'quake', scope: 'servers' });
+      const {
+        matches: [server],
+      } = await service.search({ query: 'quake', scope: 'servers' });
       expect(server!.score).toBeCloseTo(1, 6);
     });
 
@@ -1126,9 +1229,9 @@ describe('CatalogService', () => {
         await vi.advanceTimersByTimeAsync(1100);
 
         expect(service.stats().initializedAt).not.toBe(initial);
-        const tools = await service.search({ query: 'mixed', scope: 'tools' });
+        const { matches: tools } = await service.search({ query: 'mixed', scope: 'tools' });
         expect(tools.find((r) => r.name === 'earthquake_search')?.score).toBeCloseTo(COSINE, 6);
-        const servers = await service.search({ query: 'mixed', scope: 'servers' });
+        const { matches: servers } = await service.search({ query: 'mixed', scope: 'servers' });
         expect(servers.find((r) => r.name === 'earthquake-mcp-server')?.score).toBeCloseTo(
           COSINE,
           6,
@@ -1144,9 +1247,9 @@ describe('CatalogService', () => {
         );
         await vi.advanceTimersByTimeAsync(1100);
 
-        const tools = await service.search({ query: 'mixed', scope: 'tools' });
+        const { matches: tools } = await service.search({ query: 'mixed', scope: 'tools' });
         expect(tools.find((r) => r.name === 'earthquake_search')?.score).toBeCloseTo(COSINE, 6);
-        const servers = await service.search({ query: 'mixed', scope: 'servers' });
+        const { matches: servers } = await service.search({ query: 'mixed', scope: 'servers' });
         expect(servers.find((r) => r.name === 'earthquake-mcp-server')?.score).toBeCloseTo(
           COSINE,
           6,
